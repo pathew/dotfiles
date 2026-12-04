@@ -9,18 +9,47 @@
 # To activate a stale project: add its directory name to ACTIVE_PROJECTS below.
 # To suppress stale-project notifications: add name to STALE_QUIET below.
 set -euo pipefail
+# cron starts with PATH=/usr/bin:/bin, where none of the scanners live (until 29 Nov 2026
+# every tool was "not installed" and only npm's absence was reported).
+export PATH="/opt/homebrew/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+HARNESS_DIR="${SECURITY_HARNESS_DIR:-$HOME/source/Claude-code/security-harness}"
+DAST_EVERY_DAYS=7
 
 LOG_DIR="$HOME/.local/logs"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/security-scan.log"
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 TOTAL_FAILURES=0
+VULN_WARNINGS=0     # medium/low CVEs (not a FAIL, but you still get told)
+TOTAL_OUTDATED=0    # scanners or rule sets behind their latest release
+MISSED=""           # set when the previous run is more than 36 h old
 
-log()   { echo "$1" | tee -a "$LOG"; }
+# Write to the log once (cron already redirects stdout to the same file); echo to a terminal too.
+log()   { echo "$1" >> "$LOG"; if [ -t 1 ]; then echo "$1"; fi; }
 pass()  { log "[PASS] $1"; }
 fail()  { log "[FAIL] $1"; TOTAL_FAILURES=$((TOTAL_FAILURES+1)); }
 warn()  { log "[WARN] $1"; }
+outdated() { log "[OUTDATED] $1"; TOTAL_OUTDATED=$((TOTAL_OUTDATED+1)); }
 header(){ log ""; log "=== $1 ==="; }
+
+# Missed nights: cron does not run while the Mac is off, and nothing else would notice.
+# Read the previous run's timestamp before this run writes its own header.
+LAST_RUN=$(grep -oE 'Nightly Security Scan — [0-9-]+ [0-9:]+' "$LOG" 2>/dev/null | tail -1 | sed 's/.*— //' || true)
+if [ -n "$LAST_RUN" ]; then
+    LAST_EPOCH=$(date -j -f '%Y-%m-%d %H:%M:%S' "$LAST_RUN" +%s 2>/dev/null || echo 0)
+    AGE_H=$(( ($(date +%s) - LAST_EPOCH) / 3600 ))
+    [ "$AGE_H" -gt 36 ] && MISSED="previous scan was ${AGE_H}h ago ($LAST_RUN)"
+fi
+
+# version_lt A B: true when version A is older than B (ignores a leading "v").
+version_lt() {
+    local a="${1#v}" b="${2#v}"
+    [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && \
+        [ "$(printf '%s\n%s\n' "$a" "$b" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$a" ]
+}
+# Latest release tag of a GitHub repo (anonymous API, no account details sent).
+latest_github() { curl -fsS --max-time 15 "https://api.github.com/repos/$1/releases/latest" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true; }
 
 log ""
 log "╔══════════════════════════════════════════════════╗"
@@ -34,6 +63,8 @@ ACTIVE_PROJECTS=(
     "forex-trade"
     "pokemon-tracker"
     "market-data-platform"
+    "api-gateway"
+    "security-harness"
 )
 
 # ─── Auto-discover all project repos ─────────────────────────────────────────
@@ -71,6 +102,52 @@ for r in "${ACTIVE_REPOS[@]}"; do log "  · $(basename "$r")"; done
 if [ ${#STALE_REPOS[@]} -gt 0 ]; then
     log "Stale (activity-watch only): ${#STALE_REPOS[@]}"
     for r in "${STALE_REPOS[@]}"; do log "  · $(basename "$r")"; done
+fi
+[ -n "$MISSED" ] && warn "Missed run(s): $MISSED"
+
+# ─── Scanner upkeep — rules refreshed, tools checked against latest releases ──
+# Rule sets update automatically (they are data, signed/published by the vendors).
+# Tool binaries are only REPORTED as outdated: each upgrade is vetted before install.
+header "Scanner upkeep"
+if command -v grype &>/dev/null; then
+    if grype db update >/dev/null 2>&1; then
+        pass "Grype vulnerability DB: $(grype db status 2>/dev/null | awk '/^Built/{print "built " $2}')"
+    else
+        fail "Grype vulnerability DB: update failed (scans may miss new CVEs)"
+    fi
+fi
+# Semgrep: --config=auto pulls the current registry rules on every run (nothing to do).
+NUCLEI_STAMP="$LOG_DIR/.nuclei-templates-updated"
+if command -v nuclei &>/dev/null; then
+    if [ -n "$(find "$NUCLEI_STAMP" -mtime -7 2>/dev/null)" ]; then
+        pass "Nuclei templates: updated within 7 days"
+    elif nuclei -update-templates -silent >/dev/null 2>&1; then
+        touch "$NUCLEI_STAMP"
+        pass "Nuclei templates: updated ($(nuclei -templates-version 2>&1 | grep -oE 'v[0-9.]+' | tail -1))"
+    else
+        fail "Nuclei templates: weekly update failed"
+    fi
+fi
+
+check_tool() {  # name installed latest
+    if [ -z "$3" ]; then warn "$1: could not look up the latest release"
+    elif version_lt "$2" "$3"; then outdated "$1 ${2#v} -> ${3#v} available"
+    else pass "$1 ${2#v}: current"; fi
+}
+command -v grype  &>/dev/null && check_tool grype  "$(grype version 2>/dev/null | awk '/^Version:/{print $2}')" "$(latest_github anchore/grype)"
+command -v nuclei &>/dev/null && check_tool nuclei "$(nuclei -version 2>&1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)" "$(latest_github projectdiscovery/nuclei)"
+ZAP_JAR=$(ls "$HOME"/.local/share/zap/zap-*.jar 2>/dev/null | head -1 || true)
+[ -n "$ZAP_JAR" ] && check_tool "OWASP ZAP" "$(basename "$ZAP_JAR" .jar | sed 's/^zap-//')" "$(latest_github zaproxy/zaproxy)"
+PIP_OUTDATED=$(python3 -m pip list --outdated --format=json 2>/dev/null | python3 -c '
+import json, sys
+tools = {"bandit", "semgrep", "cyclonedx-bom", "pip-audit"}
+for p in json.load(sys.stdin):
+    if p["name"].lower() in tools:
+        print(p["name"], p["version"], p["latest_version"])' 2>/dev/null || true)
+if [ -n "$PIP_OUTDATED" ]; then
+    while read -r name have want; do outdated "$name $have -> $want available"; done <<< "$PIP_OUTDATED"
+else
+    pass "bandit / semgrep / cyclonedx-bom / pip-audit: current"
 fi
 
 # ─── Helper: run full scan on a single repo ───────────────────────────────────
@@ -150,18 +227,29 @@ scan_repo() {
                 GRYPE_OUT=$(grype "sbom:$SBOM_DIR/python-sbom.json" --output table 2>&1 || true)
                 local HIGH
                 HIGH=$(echo "$GRYPE_OUT" | grep -cE "High|Critical" || true)
+                local MED
+                MED=$(echo "$GRYPE_OUT" | grep -cE " (Medium|Low) " || true)
                 if [ "$HIGH" -gt 0 ]; then
                     fail "[$PROJECT] Grype Python: $HIGH HIGH/CRITICAL CVE(s)"
                     echo "$GRYPE_OUT" | grep -E "High|Critical" >> "$LOG"
+                elif [ "$MED" -gt 0 ]; then
+                    warn "[$PROJECT] Grype Python: $MED medium/low CVE(s) — fix versions below"
+                    VULN_WARNINGS=$((VULN_WARNINGS+MED))
                 else
                     pass "[$PROJECT] Grype Python: clean"
                 fi
+                # Patch list: package, installed, fixed-in, advisory (pin these in requirements)
+                echo "$GRYPE_OUT" | awk 'NR>1 && $3 ~ /[0-9]/ {print "    FIX " $1 " " $2 " -> " $3 "  (" $5 ", " $6 ")"}' | sort -u >> "$LOG"
             fi
         fi
 
         if [ -n "$FRONTEND" ] && [ -f "$FRONTEND/package.json" ]; then
-            if (cd "$FRONTEND" && npm sbom --sbom-format cyclonedx \
-                --package-lock-only > "$SBOM_DIR/npm-sbom.json" 2>/dev/null); then
+            # npm sbom refuses a lockfile whose optional, other-platform packages are not
+            # installed (pokemon: Tailwind's wasm32 build) — retry without optional ones.
+            if (cd "$FRONTEND" && { npm sbom --sbom-format cyclonedx --package-lock-only \
+                    > "$SBOM_DIR/npm-sbom.json" 2>/dev/null || \
+                  npm sbom --sbom-format cyclonedx --package-lock-only --omit optional \
+                    > "$SBOM_DIR/npm-sbom.json" 2>/dev/null; }); then
                 local GRYPE_NPM
                 GRYPE_NPM=$(grype "sbom:$SBOM_DIR/npm-sbom.json" --output table 2>&1 || true)
                 local NPM_HIGH
@@ -172,6 +260,8 @@ scan_repo() {
                 else
                     pass "[$PROJECT] Grype npm: clean"
                 fi
+            else
+                fail "[$PROJECT] Grype npm: could not build the npm SBOM (scan skipped)"
             fi
         fi
     else
@@ -195,11 +285,33 @@ for REPO in "${ACTIVE_REPOS[@]}"; do
     scan_repo "$REPO"
 done
 
+# ─── Weekly DAST (security-harness, safe mode) ────────────────────────────────
+# Runs when the newest DAST report is DAST_EVERY_DAYS old or more, so a week the Mac
+# slept through the scheduled night is caught up on the next nightly run.
+if [ -x "$HARNESS_DIR/scripts/weekly_dast.sh" ]; then
+    header "DAST (weekly)"
+    RECENT_DAST=$(find "$HARNESS_DIR/reports" -mindepth 2 -maxdepth 2 -type d -mtime "-$DAST_EVERY_DAYS" 2>/dev/null | head -1)
+    if [ -n "$RECENT_DAST" ] && [ "${FORCE_DAST:-0}" != "1" ]; then
+        pass "DAST: last run within $DAST_EVERY_DAYS days ($(basename "$(dirname "$RECENT_DAST")")/$(basename "$RECENT_DAST"))"
+    else
+        DAST_OUT=$("$HARNESS_DIR/scripts/weekly_dast.sh" 2>&1) && DAST_RC=0 || DAST_RC=$?
+        while IFS= read -r line; do
+            case "$line" in
+                "[FAIL]"*) fail "${line#\[FAIL\] }" ;;
+                "[PASS]"*) pass "${line#\[PASS\] }" ;;
+                *) [ -n "$line" ] && log "$line" ;;
+            esac
+        done <<< "$DAST_OUT"
+    fi
+else
+    warn "DAST: $HARNESS_DIR/scripts/weekly_dast.sh not found"
+fi
+
 # ─── Activity watch: stale projects ──────────────────────────────────────────
 # If a stale project has commits since the last scan run, notify the user.
 # No scan is run — just a prompt to trigger one manually when ready.
 STALE_CHANGED=()
-for REPO in "${STALE_REPOS[@]}"; do
+for REPO in ${STALE_REPOS[@]+"${STALE_REPOS[@]}"}; do
     PROJECT="$(basename "$REPO")"
     # Commits in the last 24 h (matches nightly cadence)
     RECENT=$(git -C "$REPO" log --oneline --since="24 hours ago" 2>/dev/null | wc -l | tr -d ' ')
@@ -212,11 +324,17 @@ done
 # ─── Summary ──────────────────────────────────────────────────────────────────
 log ""
 log "════════════════════════════════════════════════════"
-if [ "$TOTAL_FAILURES" -eq 0 ]; then
-    log "[OK] All active projects clean — $TIMESTAMP"
+PARTS=()
+[ "$TOTAL_FAILURES" -gt 0 ] && PARTS+=("$TOTAL_FAILURES failed")
+[ "$VULN_WARNINGS" -gt 0 ]  && PARTS+=("$VULN_WARNINGS medium/low vuln(s)")
+[ "$TOTAL_OUTDATED" -gt 0 ] && PARTS+=("$TOTAL_OUTDATED scanner(s) outdated")
+[ -n "$MISSED" ]            && PARTS+=("missed run")
+if [ ${#PARTS[@]} -eq 0 ]; then
+    log "[OK] All active projects clean, scanners current — $TIMESTAMP"
 else
-    log "[ALERT] $TOTAL_FAILURES check(s) failed — see $LOG"
-    osascript -e "display notification \"$TOTAL_FAILURES issue(s) in active projects — check ~/.local/logs/security-scan.log\" with title \"Nightly Security Scan\" sound name \"Basso\"" 2>/dev/null || true
+    SUMMARY=$(printf "%s, " ${PARTS[@]+"${PARTS[@]}"} | sed 's/, $//')
+    log "[ALERT] $SUMMARY — see $LOG"
+    osascript -e "display notification \"$SUMMARY — details in ~/.local/logs/security-scan.log\" with title \"Nightly Security Scan\" sound name \"Basso\"" 2>/dev/null || true
 fi
 
 if [ ${#STALE_CHANGED[@]} -gt 0 ]; then
