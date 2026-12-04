@@ -13,7 +13,7 @@ set -euo pipefail
 # every tool was "not installed" and only npm's absence was reported).
 export PATH="/opt/homebrew/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 HARNESS_DIR="${SECURITY_HARNESS_DIR:-$HOME/source/Claude-code/security-harness}"
-DAST_EVERY_DAYS=7
+DAST_OVERDUE_DAYS=8   # alert if any app has gone this long without a DAST report
 
 LOG_DIR="$HOME/.local/logs"
 mkdir -p "$LOG_DIR"
@@ -285,24 +285,41 @@ for REPO in "${ACTIVE_REPOS[@]}"; do
     scan_repo "$REPO"
 done
 
-# ─── Weekly DAST (security-harness, safe mode) ────────────────────────────────
-# Runs when the newest DAST report is DAST_EVERY_DAYS old or more, so a week the Mac
-# slept through the scheduled night is caught up on the next nightly run.
+# ─── DAST rotation (security-harness, safe mode, one app per night) ───────────
+# Each night the app whose newest DAST report is oldest gets a DEEP scan (passive ZAP +
+# Nuclei standard, CVE and tech templates; up to 3 h). With N apps, each is fully scanned
+# every N nights, and no night runs for more than one app's deep scan. Missed nights just
+# push the rotation back; an app with no report for DAST_OVERDUE_DAYS raises an alert.
+newest_report() {  # prints the newest report folder name for a target, or nothing
+    ls -1 "$HARNESS_DIR/reports/$1" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z$' | sort | tail -1 || true
+}
 if [ -x "$HARNESS_DIR/scripts/weekly_dast.sh" ]; then
-    header "DAST (weekly)"
-    RECENT_DAST=$(find "$HARNESS_DIR/reports" -mindepth 2 -maxdepth 2 -type d -mtime "-$DAST_EVERY_DAYS" 2>/dev/null | head -1)
-    if [ -n "$RECENT_DAST" ] && [ "${FORCE_DAST:-0}" != "1" ]; then
-        pass "DAST: last run within $DAST_EVERY_DAYS days ($(basename "$(dirname "$RECENT_DAST")")/$(basename "$RECENT_DAST"))"
-    else
-        DAST_OUT=$("$HARNESS_DIR/scripts/weekly_dast.sh" 2>&1) && DAST_RC=0 || DAST_RC=$?
+    header "DAST (nightly rotation, deep)"
+    NEXT_TARGET=""; NEXT_STAMP="99999999T999999Z"
+    for t in "$HARNESS_DIR"/targets/*.yaml; do
+        name=$(basename "$t" .yaml); stamp=$(newest_report "$name"); stamp=${stamp:-00000000T000000Z}
+        if [[ "$stamp" < "$NEXT_STAMP" ]]; then NEXT_TARGET=$name; NEXT_STAMP=$stamp; fi
+    done
+    if [ -n "$NEXT_TARGET" ]; then
+        log "Tonight: $NEXT_TARGET (last report $NEXT_STAMP)"
+        DAST_OUT=$("$HARNESS_DIR/scripts/weekly_dast.sh" --deep "$NEXT_TARGET" 2>&1) && DAST_RC=0 || DAST_RC=$?
         while IFS= read -r line; do
             case "$line" in
                 "[FAIL]"*) fail "${line#\[FAIL\] }" ;;
                 "[PASS]"*) pass "${line#\[PASS\] }" ;;
+                "[WARN]"*) warn "${line#\[WARN\] }" ;;
                 *) [ -n "$line" ] && log "$line" ;;
             esac
         done <<< "$DAST_OUT"
     fi
+    # Overdue check across every app (after tonight's run).
+    CUTOFF=$(date -u -v-"${DAST_OVERDUE_DAYS}"d '+%Y%m%dT%H%M%SZ')
+    for t in "$HARNESS_DIR"/targets/*.yaml; do
+        name=$(basename "$t" .yaml); stamp=$(newest_report "$name")
+        if [ -z "$stamp" ] || [[ "$stamp" < "$CUTOFF" ]]; then
+            fail "DAST $name: no report in $DAST_OVERDUE_DAYS days (last: ${stamp:-never})"
+        fi
+    done
 else
     warn "DAST: $HARNESS_DIR/scripts/weekly_dast.sh not found"
 fi
