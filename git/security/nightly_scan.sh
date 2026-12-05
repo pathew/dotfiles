@@ -293,6 +293,42 @@ for REPO in "${ACTIVE_REPOS[@]}"; do
     scan_repo "$REPO"
 done
 
+# ─── Installed Python environments — what actually runs ───────────────────────
+# BEGIN installed-env audit
+# The SBOM step reads requirements files, so it never saw indirect packages or leftovers
+# nobody declares: on 6 Dec 2026 pip-audit found ~265 CVEs (pillow, nltk, socketio...)
+# while Dependabot and Grype both reported 0. This audits each environment's
+# site-packages. It only reports (with the fixed version); upgrades are tested first.
+SYS_PY="/Library/Frameworks/Python.framework/Versions/3.13/bin/python3"
+header "Installed Python environments"
+if [ "$(command -v python3)" != "$SYS_PY" ]; then
+    # 5 Dec 2026: brew install semgrep linked Homebrew's python3 ahead of this one.
+    warn "python3 now resolves to $(command -v python3), not $SYS_PY (a Homebrew link?)"
+fi
+audit_env() {  # label python-executable
+    local label="$1" py="$2" site out rc
+    site=$("$py" -c 'import site; print(site.getsitepackages()[0])' 2>/dev/null) \
+        || { warn "[$label] could not read its site-packages"; return; }
+    out=$("$SYS_PY" -m pip_audit --progress-spinner off --path "$site" 2>&1); rc=$?
+    if [ "$rc" -eq 0 ]; then
+        pass "[$label] installed packages: no known vulnerabilities"
+    elif echo "$out" | grep -qE "Found [0-9]+ known vulnerabilit"; then
+        fail "[$label] installed packages: $(echo "$out" | grep -oE 'Found [0-9]+ known vulnerabilit[a-z]+ in [0-9]+ packages?')"
+        # One line per package: the highest fixed version clears all of its advisories.
+        echo "$out" | awk '$3 ~ /^(PYSEC|CVE|GHSA)-/ {print "    FIX " $1 " " $2 " -> " ($4 == "" ? "(no fix yet)" : $4)}' \
+            | sort -k2,2 -k5,5V | awk '{last[$2]=$0} END {for (p in last) print last[p]}' | sort >> "$LOG"
+    else
+        warn "[$label] pip-audit did not complete: $(echo "$out" | tail -1)"
+    fi
+}
+audit_env "system Python" "$SYS_PY"
+for REPO in "${ACTIVE_REPOS[@]}"; do
+    for venv in .venv venv backend/.venv backend/venv; do
+        [ -x "$REPO/$venv/bin/python" ] && audit_env "$(basename "$REPO")/$venv" "$REPO/$venv/bin/python"
+    done
+done
+# END installed-env audit
+
 # ─── DAST rotation (security-harness, safe mode, one app per night) ───────────
 # Each night the app whose newest DAST report is oldest gets a DEEP scan (passive ZAP +
 # Nuclei standard, CVE and tech templates; up to 3 h). With N apps, each is fully scanned
