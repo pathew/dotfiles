@@ -140,14 +140,22 @@ ZAP_JAR=$(ls "$HOME"/.local/share/zap/zap-*.jar 2>/dev/null | head -1 || true)
 [ -n "$ZAP_JAR" ] && check_tool "OWASP ZAP" "$(basename "$ZAP_JAR" .jar | sed 's/^zap-//')" "$(latest_github zaproxy/zaproxy)"
 PIP_OUTDATED=$(python3 -m pip list --outdated --format=json 2>/dev/null | python3 -c '
 import json, sys
-tools = {"bandit", "semgrep", "cyclonedx-bom", "pip-audit"}
+tools = {"bandit", "cyclonedx-bom", "pip-audit"}
 for p in json.load(sys.stdin):
     if p["name"].lower() in tools:
         print(p["name"], p["version"], p["latest_version"])' 2>/dev/null || true)
 if [ -n "$PIP_OUTDATED" ]; then
     while read -r name have want; do outdated "$name $have -> $want available"; done <<< "$PIP_OUTDATED"
 else
-    pass "bandit / semgrep / cyclonedx-bom / pip-audit: current"
+    pass "bandit / cyclonedx-bom / pip-audit: current"
+fi
+# Semgrep is a Homebrew formula (isolated deps) since 5 Dec 2026: as a pip package in the
+# shared Python it pinned OpenTelemetry/peewee and held back the apps' fastapi.
+if command -v brew &>/dev/null && brew list --versions semgrep &>/dev/null; then
+    check_tool semgrep "$(brew list --versions semgrep | awk '{print $2}')" \
+        "$(brew info --json=v2 semgrep 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["formulae"][0]["versions"]["stable"])' 2>/dev/null)"
+elif python3 -m pip show semgrep &>/dev/null; then
+    warn "Semgrep is installed with pip in the shared Python again; use: brew install semgrep"
 fi
 
 # ─── Helper: run full scan on a single repo ───────────────────────────────────
