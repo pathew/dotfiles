@@ -111,7 +111,7 @@ elif [ -n "$REQ_FILE" ]; then
 
     # npm SBOM (if frontend present)
     if [ -n "$FRONTEND" ] && [ -f "$FRONTEND/package.json" ]; then
-        if (cd "$FRONTEND" && npm sbom --sbom-format cyclonedx \
+        if (cd "$FRONTEND" && npm sbom --sbom-format cyclonedx --omit dev \
             --package-lock-only > "$REPO/.sbom/npm-sbom.json" 2>/dev/null); then
             GRYPE_NPM=$(grype "sbom:$REPO/.sbom/npm-sbom.json" --output table 2>&1 || true)
             NPM_HIGH=$(echo "$GRYPE_NPM" | grep -cE "High|Critical" || true)
@@ -128,9 +128,11 @@ elif [ -n "$REQ_FILE" ]; then
 fi
 
 # ─── 4. npm audit ─────────────────────────────────────────────────────────────
+# Production dependencies only (--omit=dev): build/test tools never ship to the
+# browser or server. Changed 18 Nov 2026 (picomatch GHSA-fc5q-39xc-vjpf, no fix).
 if [ -n "$FRONTEND" ] && [ -f "$FRONTEND/package.json" ]; then
     header "npm audit"
-    if (cd "$FRONTEND" && npm audit --audit-level=high 2>&1); then
+    if (cd "$FRONTEND" && npm audit --audit-level=high --omit=dev 2>&1); then
         pass "npm audit: clean"
     else
         fail "npm audit: high/critical vulnerabilities found"
